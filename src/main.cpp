@@ -73,10 +73,12 @@ struct Settings {
     int reloadAnim = 1; float reloadLineDim = 0.35f; int reloadPulse = 1;
     int hitMark = 1; float hitSize = 8.f; int hitAlpha = 255; float hitKillScale = 1.6f;
     int hitR = 255, hitG = 255, hitB = 255; float hitTime = 0.25f; int hitVehicle = 0;
-    int debug = 0;
+    int debug = 1;
+    int forceShow = 0;   // test: draw crosshair always (ignores aim/slot checks)
 };
 Settings S;
 char g_iniPath[MAX_PATH];
+char g_logPath[MAX_PATH];
 const char* SEC = "DynamicCrosshair";
 
 int  GI(const char* k, int d) {
@@ -115,7 +117,8 @@ void LoadConfig() {
     S.hitAlpha = GI("HitMarkAlpha", S.hitAlpha); S.hitKillScale = GF("HitMarkKillScale", S.hitKillScale);
     S.hitR = GI("HitMarkR", 255); S.hitG = GI("HitMarkG", 255); S.hitB = GI("HitMarkB", 255);
     S.hitTime = GF("HitMarkTime", S.hitTime); S.hitVehicle = GI("HitMarkVehicle", 0);
-    S.debug = GI("Debug", 0);
+    S.debug = GI("Debug", 1);
+    S.forceShow = GI("CrosshairForceShow", 0);
 }
 
 // ---------------- logging ----------------
@@ -123,6 +126,7 @@ void Log(const char* fmt, ...) {
     char buf[512]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
     char line[600]; sprintf_s(line, "[DXH] %s\n", buf);
     OutputDebugStringA(line);
+    if (g_logPath[0]) { FILE* f = nullptr; if (fopen_s(&f, g_logPath, "a") == 0 && f) { fputs(line, f); fclose(f); } }
 }
 
 // ---------------- game state ----------------
@@ -282,15 +286,22 @@ void DrawCrosshair(IDirect3DDevice9* dev) {
     if (rd<uint8_t>(ADDR_USER_PAUSE) || rd<uint8_t>(ADDR_CODE_PAUSE) || rd<uint8_t>(ADDR_MENU_ACTIVE)) return;
 
     uintptr_t ped = rd<uintptr_t>(ADDR_PLAYER_PED);
-    if (!ped) return;
+    if (!ped) { if (S.debug) { static int n; if (n++ < 3) Log("player ped pointer is null"); } return; }
 
     int camIdx = rd<uint8_t>(ADDR_CAMERA + CAM_ACTIVE_IDX);
     if (camIdx < 0 || camIdx > 2) camIdx = 0;
     unsigned camMode = rd<uint16_t>(ADDR_CAMERA + CAM_ARRAY + camIdx * CAM_SIZE + CAM_MODE);
-    if (!IsAimMode(camMode)) return;
-
     int slot = rd<uint8_t>(ped + PED_ACTIVE_SLOT);
-    if (!SlotAllowed(slot)) return;
+    if (S.debug) {
+        static DWORD lastSt; DWORD t = GetTickCount();
+        if (t - lastSt > 1000) { lastSt = t; Log("state: ped=%p camIdx=%d camMode=%u slot=%d aimMode=%d slotOk=%d",
+            (void*)ped, camIdx, camMode, slot, (int)IsAimMode(camMode), (int)SlotAllowed(slot)); }
+    }
+    if (!S.forceShow) {
+        if (!IsAimMode(camMode)) return;
+        if (!SlotAllowed(slot)) return;
+    }
+    if (slot < 0 || slot > 12) slot = 0;
 
     uintptr_t wep = ped + PED_WEAPONS + slot * WEAPON_SIZE;
     bool reloading = rd<uint32_t>(wep + WEAPON_STATE) == 2;
@@ -366,6 +377,7 @@ typedef HRESULT (__stdcall *EndScene_t)(IDirect3DDevice9*);
 EndScene_t g_origEndScene = nullptr;
 
 HRESULT __stdcall HookedEndScene(IDirect3DDevice9* dev) {
+    static int calls = 0; static int mainCalls = 0; ++calls;
     IDirect3DSurface9 *rt = nullptr, *bb = nullptr;
     bool isMain = false;
     if (SUCCEEDED(dev->GetRenderTarget(0, &rt)) && rt) {
@@ -375,6 +387,8 @@ HRESULT __stdcall HookedEndScene(IDirect3DDevice9* dev) {
         }
         rt->Release();
     }
+    if (isMain) ++mainCalls;
+    if (S.debug && (calls == 1 || calls == 600)) Log("EndScene calls=%d mainPass=%d", calls, mainCalls);
     if (isMain) { UpdateHits(); DrawCrosshair(dev); DrawHitMark(dev); }
     return g_origEndScene(dev);
 }
@@ -390,6 +404,7 @@ bool InstallHook(IDirect3DDevice9* dev) {
 }
 
 DWORD WINAPI InitThread(LPVOID) {
+    Log("InitThread started; version byte=0x%02X (expect 0x94)", rd<uint8_t>(ADDR_VERSION_CHECK));
     if (rd<uint8_t>(ADDR_VERSION_CHECK) != 0x94) {
         Log("unsupported gta_sa.exe (need 1.0 US) - plugin disabled");
         return 0;
@@ -413,6 +428,7 @@ DWORD WINAPI InitThread(LPVOID) {
     if (!dev) { Log("D3D9 device not found"); return 0; }
     Sleep(1000); // let other plugins (SA-MP etc.) finish their own hooks first
     dev = rd<IDirect3DDevice9*>(ADDR_D3D_DEVICE);
+    Log("device=%p", (void*)dev);
     Log(InstallHook(dev) ? "DynamicCrosshair v1.4-pc active" : "failed to hook EndScene");
     return 0;
 }
@@ -424,7 +440,9 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(h);
         GetModuleFileNameA(h, g_iniPath, MAX_PATH);
         char* dot = strrchr(g_iniPath, '.');
-        if (dot) strcpy_s(dot, g_iniPath + MAX_PATH - dot, ".ini");  // DynamicCrosshair.ini beside the .asi
+        strcpy_s(g_logPath, g_iniPath);
+        if (dot) { strcpy_s(dot, g_iniPath + MAX_PATH - dot, ".ini"); }
+        char* d2 = strrchr(g_logPath, '.'); if (d2) strcpy_s(d2, g_logPath + MAX_PATH - d2, ".log");
         CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
     }
     return TRUE;
