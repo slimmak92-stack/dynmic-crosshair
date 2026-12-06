@@ -26,7 +26,7 @@
 namespace {
 
 // ---------------- game addresses (GTA SA 1.0 US) ----------------
-constexpr uintptr_t ADDR_VERSION_CHECK = 0x82457C;  // byte == 0x94 on 1.0 US
+constexpr uintptr_t ADDR_VERSION_CHECK = 0x82457C;  // uint16 == 0x94BF on 1.0 US
 constexpr uintptr_t ADDR_D3D_DEVICE    = 0xC97C28;  // IDirect3DDevice9*
 constexpr uintptr_t ADDR_PLAYER_PED    = 0xB6F5F0;  // CPlayerPed*
 constexpr uintptr_t ADDR_CAMERA        = 0xB6F028;  // TheCamera
@@ -404,8 +404,8 @@ bool InstallHook(IDirect3DDevice9* dev) {
 }
 
 DWORD WINAPI InitThread(LPVOID) {
-    Log("InitThread started; version byte=0x%02X (expect 0x94)", rd<uint8_t>(ADDR_VERSION_CHECK));
-    if (rd<uint8_t>(ADDR_VERSION_CHECK) != 0x94) {
+    Log("InitThread started; version word=0x%04X (expect 0x94BF)", rd<uint16_t>(ADDR_VERSION_CHECK));
+    if (rd<uint16_t>(ADDR_VERSION_CHECK) != 0x94BF) {
         Log("unsupported gta_sa.exe (need 1.0 US) - plugin disabled");
         return 0;
     }
