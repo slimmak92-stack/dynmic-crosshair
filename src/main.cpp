@@ -43,6 +43,8 @@ constexpr int PED_HEALTH = 0x540;      // float
 constexpr int PED_LAST_DAM_ENT = 0x764; // CEntity* of last damager
 constexpr int VEH_HEALTH = 0x4C0;      // float
 constexpr int WEAPON_CLIP = 0x8;       // ammo in clip
+constexpr uintptr_t ADDR_GAME_TIME     = 0xB7CB84;  // CTimer::m_snTimeInMilliseconds
+constexpr int WEAPON_NEXT_SHOT = 0x10;  // CWeapon::m_nTimer (game ms when reload/next shot ends)
 constexpr uintptr_t ADDR_CHud_DrawCrossHairs = 0x58E020; // optional hide (CrosshairHideHud)
 
 // CPed offsets
@@ -371,6 +373,41 @@ bool DrawCrosshair(IDirect3DDevice9* dev) {
 
     Flush(dev, buf, tris);
     shown = true;
+
+    // ---- reload progress ring ----
+    {
+        static bool prevReload = false; static int prevSlot = -1;
+        static uint32_t rStart = 0, rTotal = 2000;
+        uint32_t gnow = rd<uint32_t>(ADDR_GAME_TIME);
+        if (reloading && (!prevReload || slot != prevSlot)) {
+            uint32_t endT = rd<uint32_t>(wep + WEAPON_NEXT_SHOT);
+            int32_t total = (int32_t)(endT - gnow);
+            rTotal = (total >= 200 && total <= 10000) ? (uint32_t)total : 2000;  // fallback if timer value is unusable
+            rStart = gnow;
+            if (S.debug) Log("reload start: total=%u ms", rTotal);
+        }
+        prevReload = reloading; prevSlot = slot;
+        if (reloading && S.reloadAnim) {
+            float prog = std::clamp((float)(gnow - rStart) / (float)rTotal, 0.f, 1.f);
+            float rad = (S.gap + S.size + 7.f) * scale + std::max(0.f, g_curSpread) * scale;
+            float rth = std::max(1.f, th);
+            const int SEG = 48;
+            const float PI2 = 6.2831853f;
+            Vtx rb[6 * SEG * 2], *rv = rb;
+            DWORD trackCol = D3DCOLOR_ARGB(std::clamp(S.a / 4, 0, 255), std::clamp(S.r,0,255), std::clamp(S.g,0,255), std::clamp(S.b,0,255));
+            DWORD fillCol  = D3DCOLOR_ARGB(std::clamp(S.a, 0, 255), std::clamp(S.r,0,255), std::clamp(S.g,0,255), std::clamp(S.b,0,255));
+            for (int i = 0; i < SEG; ++i) {
+                float a0 = -1.5707963f + PI2 * i / SEG, a1 = -1.5707963f + PI2 * (i + 1) / SEG;
+                AddLine(rv, cx + std::cos(a0) * rad, cy + std::sin(a0) * rad, cx + std::cos(a1) * rad, cy + std::sin(a1) * rad, rth, trackCol);
+            }
+            int fillSeg = (int)std::ceil(prog * SEG);
+            for (int i = 0; i < fillSeg && i < SEG; ++i) {
+                float a0 = -1.5707963f + PI2 * i / SEG, a1 = -1.5707963f + PI2 * (i + 1) / SEG;
+                AddLine(rv, cx + std::cos(a0) * rad, cy + std::sin(a0) * rad, cx + std::cos(a1) * rad, cy + std::sin(a1) * rad, rth, fillCol);
+            }
+            Flush(dev, rb, (UINT)((rv - rb) / 3));
+        }
+    }
 
     if (S.debug) {
         static DWORD lastLog; if (now - lastLog > 1000) { lastLog = now;
