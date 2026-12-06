@@ -12,6 +12,7 @@
 // and were NOT runtime-tested in the build environment. Debug=1 logs what is read.
 
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <d3d9.h>
 #include <cstdint>
@@ -34,6 +35,14 @@ constexpr uintptr_t ADDR_CHAIR_MULT_Y  = 0xB6EC10;  // CCamera::m_f3rdPersonCHai
 constexpr uintptr_t ADDR_USER_PAUSE    = 0xB7CB49;  // CTimer::m_UserPause
 constexpr uintptr_t ADDR_CODE_PAUSE    = 0xB7CB48;  // CTimer::m_CodePause
 constexpr uintptr_t ADDR_MENU_ACTIVE   = 0xBA67A4;  // FrontEndMenuManager.m_bMenuActive
+constexpr uintptr_t ADDR_PED_POOL      = 0xB74490;  // CPool<CPed>** (CPools::ms_pPedPool)
+constexpr uintptr_t ADDR_VEH_POOL      = 0xB74494;  // CPool<CVehicle>**
+constexpr int POOL_OBJECTS = 0x0, POOL_FLAGS = 0x4, POOL_SIZE = 0x8;
+constexpr int PED_STRIDE = 0x7C4, VEH_STRIDE = 0x5A0;
+constexpr int PED_HEALTH = 0x540;      // float
+constexpr int PED_LAST_DAM_ENT = 0x764; // CEntity* of last damager
+constexpr int VEH_HEALTH = 0x4C0;      // float
+constexpr int WEAPON_CLIP = 0x8;       // ammo in clip
 constexpr uintptr_t ADDR_CHud_DrawCrossHairs = 0x58E020; // optional hide (CrosshairHideHud)
 
 // CPed offsets
@@ -62,6 +71,8 @@ struct Settings {
     int hideHud = 0, hideRender = 0;
     float gameX = 0.f, gameY = 0.f;   // optional overrides (fraction of screen) for Mode=0
     int reloadAnim = 1; float reloadLineDim = 0.35f; int reloadPulse = 1;
+    int hitMark = 1; float hitSize = 8.f; int hitAlpha = 255; float hitKillScale = 1.6f;
+    int hitR = 255, hitG = 255, hitB = 255; float hitTime = 0.25f; int hitVehicle = 0;
     int debug = 0;
 };
 Settings S;
@@ -100,6 +111,10 @@ void LoadConfig() {
     S.gameX = GF("CrosshairGameX", 0.f); S.gameY = GF("CrosshairGameY", 0.f);
     S.reloadAnim = GI("ReloadAnim", 1); S.reloadLineDim = GF("ReloadLineDim", S.reloadLineDim);
     S.reloadPulse = GI("ReloadPulse", 1);
+    S.hitMark = GI("HitMark", 1); S.hitSize = GF("HitMarkSize", S.hitSize);
+    S.hitAlpha = GI("HitMarkAlpha", S.hitAlpha); S.hitKillScale = GF("HitMarkKillScale", S.hitKillScale);
+    S.hitR = GI("HitMarkR", 255); S.hitG = GI("HitMarkG", 255); S.hitB = GI("HitMarkB", 255);
+    S.hitTime = GF("HitMarkTime", S.hitTime); S.hitVehicle = GI("HitMarkVehicle", 0);
     S.debug = GI("Debug", 0);
 }
 
@@ -135,6 +150,131 @@ void AddRect(Vtx*& v, float x0, float y0, float x1, float y1, DWORD c) {
     v[0] = {x0, y0, 0.f, 1.f, c}; v[1] = {x1, y0, 0.f, 1.f, c}; v[2] = {x0, y1, 0.f, 1.f, c};
     v[3] = {x1, y0, 0.f, 1.f, c}; v[4] = {x1, y1, 0.f, 1.f, c}; v[5] = {x0, y1, 0.f, 1.f, c};
     v += 6;
+}
+
+void Flush(IDirect3DDevice9* dev, Vtx* buf, UINT tris) {
+    IDirect3DStateBlock9* sb = nullptr;
+    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb)) || !sb) return;
+    sb->Capture();
+
+    dev->SetVertexShader(nullptr); dev->SetPixelShader(nullptr);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    dev->SetTexture(0, nullptr);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, tris, buf, sizeof(Vtx));
+
+    sb->Apply(); sb->Release();
+
+}
+
+
+void CenterPos(IDirect3DDevice9* dev, float& W, float& H, float& cx, float& cy) {
+    D3DVIEWPORT9 vp; dev->GetViewport(&vp);
+    W = (float)vp.Width; H = (float)vp.Height;
+    float scale = H / 720.f;
+    if (S.mode == 1) { cx = W * 0.5f; cy = H * 0.5f; }
+    else {
+        float mx = S.gameX > 0.f ? S.gameX : rd<float>(ADDR_CHAIR_MULT_X);
+        float my = S.gameY > 0.f ? S.gameY : rd<float>(ADDR_CHAIR_MULT_Y);
+        cx = W * mx; cy = H * my;
+    }
+    cx += S.offX * scale; cy += S.offY * scale;
+}
+
+// ---- hit detection by polling pools (no hook on CWeapon::DoBulletImpact) ----
+struct Track { float hp = -1.f; };
+Track g_pedTrack[140 + 64], g_vehTrack[110 + 64];
+DWORD g_hitStart = 0; bool g_hitKill = false;
+DWORD g_lastFire = 0; int g_lastClip = -1; int g_lastSlot = -1;
+
+void UpdateHits() {
+    DWORD now = GetTickCount();
+    uintptr_t player = rd<uintptr_t>(ADDR_PLAYER_PED);
+    if (!player || !S.hitMark) return;
+
+    // detect the player firing (clip drops) - used to attribute vehicle damage
+    int slot = rd<uint8_t>(player + PED_ACTIVE_SLOT);
+    if (slot >= 0 && slot < 13) {
+        int clip = (int)rd<uint32_t>(player + PED_WEAPONS + slot * WEAPON_SIZE + WEAPON_CLIP);
+        if (slot == g_lastSlot && g_lastClip >= 0 && clip < g_lastClip) g_lastFire = now;
+        g_lastSlot = slot; g_lastClip = clip;
+    }
+
+    uintptr_t pool = rd<uintptr_t>(ADDR_PED_POOL);
+    if (pool) {
+        uintptr_t objs = rd<uintptr_t>(pool + POOL_OBJECTS), flags = rd<uintptr_t>(pool + POOL_FLAGS);
+        int n = std::min<int>(rd<int>(pool + POOL_SIZE), (int)(sizeof(g_pedTrack) / sizeof(Track)));
+        for (int i = 0; i < n; ++i) {
+            if (rd<uint8_t>(flags + i) & 0x80) { g_pedTrack[i].hp = -1.f; continue; }
+            uintptr_t ped = objs + (uintptr_t)i * PED_STRIDE;
+            if (ped == player) { g_pedTrack[i].hp = -1.f; continue; }
+            float hp = rd<float>(ped + PED_HEALTH);
+            float prev = g_pedTrack[i].hp;
+            if (prev > 0.f && hp < prev && rd<uintptr_t>(ped + PED_LAST_DAM_ENT) == player) {
+                g_hitStart = now; g_hitKill = hp <= 0.f;
+            }
+            g_pedTrack[i].hp = hp;
+        }
+    }
+    pool = rd<uintptr_t>(ADDR_VEH_POOL);
+    if (pool) {
+        uintptr_t objs = rd<uintptr_t>(pool + POOL_OBJECTS), flags = rd<uintptr_t>(pool + POOL_FLAGS);
+        int n = std::min<int>(rd<int>(pool + POOL_SIZE), (int)(sizeof(g_vehTrack) / sizeof(Track)));
+        for (int i = 0; i < n; ++i) {
+            if (rd<uint8_t>(flags + i) & 0x80) { g_vehTrack[i].hp = -1.f; continue; }
+            float hp = rd<float>(objs + (uintptr_t)i * VEH_STRIDE + VEH_HEALTH);
+            float prev = g_vehTrack[i].hp;
+            if (S.hitVehicle && prev > 0.f && hp < prev && now - g_lastFire < 400) {
+                g_hitStart = now; g_hitKill = hp <= 0.f;
+            }
+            g_vehTrack[i].hp = hp;
+        }
+    }
+}
+
+void AddLine(Vtx*& v, float x0, float y0, float x1, float y1, float th, DWORD c) {
+    float dx = x1 - x0, dy = y1 - y0, l = std::sqrt(dx * dx + dy * dy);
+    if (l < 0.001f) return;
+    float nx = -dy / l * th * 0.5f, ny = dx / l * th * 0.5f;
+    Vtx a{x0 + nx, y0 + ny, 0.f, 1.f, c}, b{x0 - nx, y0 - ny, 0.f, 1.f, c},
+        d{x1 + nx, y1 + ny, 0.f, 1.f, c}, e{x1 - nx, y1 - ny, 0.f, 1.f, c};
+    v[0] = a; v[1] = b; v[2] = d; v[3] = d; v[4] = b; v[5] = e; v += 6;
+}
+
+void DrawHitMark(IDirect3DDevice9* dev) {
+    if (!S.hitMark || !g_hitStart) return;
+    DWORD now = GetTickCount();
+    float life = S.hitTime * 1000.f, age = (float)(now - g_hitStart);
+    if (age >= life || life <= 0.f) return;
+    if (rd<uint8_t>(ADDR_USER_PAUSE) || rd<uint8_t>(ADDR_CODE_PAUSE) || rd<uint8_t>(ADDR_MENU_ACTIVE)) return;
+
+    float W, H, cx, cy; CenterPos(dev, W, H, cx, cy);
+    float scale = H / 720.f, k = 1.f - age / life;
+    float sz = S.hitSize * scale * (g_hitKill ? S.hitKillScale : 1.f);
+    float inner = (S.gap + 3.f) * scale + (1.f - k) * 3.f * scale, outer = inner + sz;
+    float th = std::max(1.f, 2.f * scale * (g_hitKill ? 1.3f : 1.f));
+    int ia = std::clamp((int)(S.hitAlpha * k), 0, 255);
+    DWORD col = g_hitKill ? D3DCOLOR_ARGB(ia, 255, 40, 40)
+                          : D3DCOLOR_ARGB(ia, std::clamp(S.hitR,0,255), std::clamp(S.hitG,0,255), std::clamp(S.hitB,0,255));
+    const float d = 0.70710678f;
+    Vtx buf[6 * 4], *v = buf;
+    for (int sx = -1; sx <= 1; sx += 2) for (int sy = -1; sy <= 1; sy += 2)
+        AddLine(v, cx + sx * inner * d, cy + sy * inner * d, cx + sx * outer * d, cy + sy * outer * d, th, col);
+    Flush(dev, buf, (UINT)((v - buf) / 3));
 }
 
 void DrawCrosshair(IDirect3DDevice9* dev) {
@@ -213,31 +353,7 @@ void DrawCrosshair(IDirect3DDevice9* dev) {
     UINT tris = (UINT)((v - buf) / 3);
     if (!tris) return;
 
-    IDirect3DStateBlock9* sb = nullptr;
-    if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb)) || !sb) return;
-    sb->Capture();
-
-    dev->SetVertexShader(nullptr); dev->SetPixelShader(nullptr);
-    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
-    dev->SetTexture(0, nullptr);
-    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-    dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-    dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
-    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
-    dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
-    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
-    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
-    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
-    dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, tris, buf, sizeof(Vtx));
-
-    sb->Apply(); sb->Release();
+    Flush(dev, buf, tris);
 
     if (S.debug) {
         static DWORD lastLog; if (now - lastLog > 1000) { lastLog = now;
@@ -259,7 +375,7 @@ HRESULT __stdcall HookedEndScene(IDirect3DDevice9* dev) {
         }
         rt->Release();
     }
-    if (isMain) DrawCrosshair(dev);
+    if (isMain) { UpdateHits(); DrawCrosshair(dev); DrawHitMark(dev); }
     return g_origEndScene(dev);
 }
 

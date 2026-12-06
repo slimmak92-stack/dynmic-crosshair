@@ -5,7 +5,7 @@ x86 ASI plugin port of the Android DynamicCrosshair mod. Install: put `DynamicCr
 - Draws the crosshair by hooking `IDirect3DDevice9::EndScene` (chains with SA-MP's hooks).
 - Only gta_sa.exe 1.0 US is supported (checked at startup).
 - Implemented: styles 0-3, colour/size/thickness/gap/offset, stand/crouch/move spread, reload dim+pulse, per-weapon-slot toggles, Mode 1 (centre) / Mode 0 (game aim point).
-- Not ported: HitMark (needs a CWeapon::DoBulletImpact hook), debug overlay. Style meanings 0-3 are my own design.
+- HitMark is polling-based (ped/vehicle pool health drops attributed to the player; kills turn red). Not ported: debug overlay. Style meanings 0-3 are my own design.
 - CrosshairHideHud=1 stubs CHud::DrawCrossHairs (off by default; may also remove the native sniper scope).
 - Addresses are from the documented 1.0 US layout and untested at runtime; set Debug=1 and watch with DebugView.
 
