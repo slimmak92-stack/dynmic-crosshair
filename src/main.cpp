@@ -135,8 +135,9 @@ float g_curSpread = 0.f;
 DWORD g_lastTick = 0;
 
 bool IsAimMode(unsigned m) {
-    // aim-weapon camera modes (sniper scope 34 is deliberately excluded - keep native scope)
-    return m == 7 || m == 8 || m == 45 || m == 46 || m == 51 || m == 53 || m == 65;
+    // 53 = aim weapon (confirmed in log); 7 = sniper scope (log: slot 6, cam 7) is excluded on purpose.
+    // 55/65 = aim from car / attached, 8/51 = rocket launcher: from the usual eCamMode list, not yet confirmed.
+    return m == 53 || m == 55 || m == 65 || m == 8 || m == 51;
 }
 
 bool SlotAllowed(int slot) {
