@@ -63,17 +63,17 @@ template <class T> T rd(uintptr_t a) { return *reinterpret_cast<T*>(a); }
 
 // ---------------- settings ----------------
 struct Settings {
-    int enabled = 1, mode = 1, style = 0;
+    int enabled = 1, mode = 0, style = 0;
     int showPistol = 1, showShotgun = 1, showSMG = 1, showRifle = 1, showHeavy = 1;
     float spread = 12.f, standSpread = 0.f, crouchSpread = -3.f, stanceSpeed = 8.f;
     int r = 255, g = 255, b = 255, a = 230;
     float size = 9.f, thickness = 2.f, gap = 4.f, offX = 0.f, offY = 0.f;
-    int hideHud = 0, hideRender = 0;
+    int hideHud = 1, hideRender = 0;
     float gameX = 0.f, gameY = 0.f;   // optional overrides (fraction of screen) for Mode=0
     int reloadAnim = 1; float reloadLineDim = 0.35f; int reloadPulse = 1;
     int hitMark = 1; float hitSize = 8.f; int hitAlpha = 255; float hitKillScale = 1.6f;
     int hitR = 255, hitG = 255, hitB = 255; float hitTime = 0.25f; int hitVehicle = 0;
-    int debug = 1;
+    int debug = 0;
     int forceShow = 0;   // test: draw crosshair always (ignores aim/slot checks)
 };
 Settings S;
@@ -96,7 +96,7 @@ float GF(const char* k, float d) {
 
 void LoadConfig() {
     S.enabled = GI("Enabled", S.enabled);
-    S.mode = GI("CrosshairMode", S.mode);           // 1 = screen centre, 0 = game's own aim point
+    S.mode = GI("CrosshairMode", 0);           // 1 = screen centre, 0 = game's own aim point
     S.style = GI("CrosshairStyle", S.style);        // 0 cross, 1 cross+dot, 2 T-shape, 3 square ring
     S.showPistol = GI("ShowPistol", 1); S.showShotgun = GI("ShowShotgun", 1);
     S.showSMG = GI("ShowSMG", 1); S.showRifle = GI("ShowRifle", 1); S.showHeavy = GI("ShowHeavy", 1);
@@ -109,7 +109,7 @@ void LoadConfig() {
     S.size = GF("CrosshairSize", S.size); S.thickness = GF("CrosshairThickness", S.thickness);
     S.gap = GF("CrosshairGap", S.gap);
     S.offX = GF("CrosshairOffsetX", 0.f); S.offY = GF("CrosshairOffsetY", 0.f);
-    S.hideHud = GI("CrosshairHideHud", 0); S.hideRender = GI("CrosshairHideRender", 0);
+    S.hideHud = GI("CrosshairHideHud", 1); S.hideRender = GI("CrosshairHideRender", 0);
     S.gameX = GF("CrosshairGameX", 0.f); S.gameY = GF("CrosshairGameY", 0.f);
     S.reloadAnim = GI("ReloadAnim", 1); S.reloadLineDim = GF("ReloadLineDim", S.reloadLineDim);
     S.reloadPulse = GI("ReloadPulse", 1);
@@ -117,7 +117,7 @@ void LoadConfig() {
     S.hitAlpha = GI("HitMarkAlpha", S.hitAlpha); S.hitKillScale = GF("HitMarkKillScale", S.hitKillScale);
     S.hitR = GI("HitMarkR", 255); S.hitG = GI("HitMarkG", 255); S.hitB = GI("HitMarkB", 255);
     S.hitTime = GF("HitMarkTime", S.hitTime); S.hitVehicle = GI("HitMarkVehicle", 0);
-    S.debug = GI("Debug", 1);
+    S.debug = GI("Debug", 0);
     S.forceShow = GI("CrosshairForceShow", 0);
 }
 
@@ -195,6 +195,8 @@ void CenterPos(IDirect3DDevice9* dev, float& W, float& H, float& cx, float& cy) 
     else {
         float mx = S.gameX > 0.f ? S.gameX : rd<float>(ADDR_CHAIR_MULT_X);
         float my = S.gameY > 0.f ? S.gameY : rd<float>(ADDR_CHAIR_MULT_Y);
+        if (mx < 0.05f || mx > 0.95f) mx = 0.5f;   // sanity: fall back to centre on garbage
+        if (my < 0.05f || my > 0.95f) my = 0.5f;
         cx = W * mx; cy = H * my;
     }
     cx += S.offX * scale; cy += S.offY * scale;
@@ -282,12 +284,13 @@ void DrawHitMark(IDirect3DDevice9* dev) {
     Flush(dev, buf, (UINT)((v - buf) / 3));
 }
 
-void DrawCrosshair(IDirect3DDevice9* dev) {
-    if (!S.enabled) return;
-    if (rd<uint8_t>(ADDR_USER_PAUSE) || rd<uint8_t>(ADDR_CODE_PAUSE) || rd<uint8_t>(ADDR_MENU_ACTIVE)) return;
+// returns true while our crosshair owns the aim display (used to hide the native one)
+bool DrawCrosshair(IDirect3DDevice9* dev) {
+    if (!S.enabled) return false;
+    if (rd<uint8_t>(ADDR_USER_PAUSE) || rd<uint8_t>(ADDR_CODE_PAUSE) || rd<uint8_t>(ADDR_MENU_ACTIVE)) return false;
 
     uintptr_t ped = rd<uintptr_t>(ADDR_PLAYER_PED);
-    if (!ped) { if (S.debug) { static int n; if (n++ < 3) Log("player ped pointer is null"); } return; }
+    if (!ped) { if (S.debug) { static int n; if (n++ < 3) Log("player ped pointer is null"); } return false; }
 
     int camIdx = rd<uint8_t>(ADDR_CAMERA + CAM_ACTIVE_IDX);
     if (camIdx < 0 || camIdx > 2) camIdx = 0;
@@ -299,8 +302,8 @@ void DrawCrosshair(IDirect3DDevice9* dev) {
             (void*)ped, camIdx, camMode, slot, (int)IsAimMode(camMode), (int)SlotAllowed(slot)); }
     }
     if (!S.forceShow) {
-        if (!IsAimMode(camMode)) return;
-        if (!SlotAllowed(slot)) return;
+        if (!IsAimMode(camMode)) return false;
+        if (!SlotAllowed(slot)) return false;
     }
     if (slot < 0 || slot > 12) slot = 0;
 
@@ -341,6 +344,7 @@ void DrawCrosshair(IDirect3DDevice9* dev) {
     float gap = std::max(0.f, S.gap + g_curSpread) * scale;
     float len = S.size * scale, th = std::max(1.f, S.thickness * scale), h = th * 0.5f;
 
+    bool shown = false; (void)shown;
     Vtx buf[6 * 8], *v = buf;
     auto lines = [&](bool top) {
         AddRect(v, cx - h, cy + gap, cx + h, cy + gap + len, col);              // bottom
@@ -363,14 +367,25 @@ void DrawCrosshair(IDirect3DDevice9* dev) {
         }
     }
     UINT tris = (UINT)((v - buf) / 3);
-    if (!tris) return;
+    if (!tris) return true;
 
     Flush(dev, buf, tris);
+    shown = true;
 
     if (S.debug) {
         static DWORD lastLog; if (now - lastLog > 1000) { lastLog = now;
             Log("slot=%d cam=%u reload=%d duck=%d spread=%.2f", slot, camMode, reloading, ducking, g_curSpread); }
     }
+    return true;
+}
+
+
+// ---- native crosshair hide: toggle a RET at CHud::DrawCrossHairs, only while our crosshair is active ----
+uint8_t g_hudOrig = 0; bool g_hudPatched = false, g_hudReady = false;
+void SetNativeHidden(bool hide) {
+    if (!g_hudReady || hide == g_hudPatched) return;
+    *(volatile uint8_t*)ADDR_CHud_DrawCrossHairs = hide ? 0xC3 : g_hudOrig;
+    g_hudPatched = hide;
 }
 
 // ---------------- EndScene hook ----------------
@@ -390,7 +405,7 @@ HRESULT __stdcall HookedEndScene(IDirect3DDevice9* dev) {
     }
     if (isMain) ++mainCalls;
     if (S.debug && (calls == 1 || calls == 600)) Log("EndScene calls=%d mainPass=%d", calls, mainCalls);
-    if (isMain) { UpdateHits(); DrawCrosshair(dev); DrawHitMark(dev); }
+    if (isMain) { UpdateHits(); bool own = DrawCrosshair(dev); DrawHitMark(dev); if (S.hideHud) SetNativeHidden(own); }
     return g_origEndScene(dev);
 }
 
@@ -413,11 +428,12 @@ DWORD WINAPI InitThread(LPVOID) {
     LoadConfig();
     if (!S.enabled) { Log("Enabled=0 - plugin inactive"); return 0; }
 
-    if (S.hideHud) {   // optional: stub CHud::DrawCrossHairs (also removes native sniper/rocket scope drawing it owns)
+    if (S.hideHud) {
         DWORD old;
         if (VirtualProtect((void*)ADDR_CHud_DrawCrossHairs, 1, PAGE_EXECUTE_READWRITE, &old)) {
-            *(uint8_t*)ADDR_CHud_DrawCrossHairs = 0xC3;
-            VirtualProtect((void*)ADDR_CHud_DrawCrossHairs, 1, old, &old);
+            g_hudOrig = *(uint8_t*)ADDR_CHud_DrawCrossHairs;
+            g_hudReady = g_hudOrig != 0xC3;
+            Log("CHud::DrawCrossHairs first byte=0x%02X", g_hudOrig);
         }
     }
 
